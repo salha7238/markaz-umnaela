@@ -1627,7 +1627,7 @@ export default function App() {
 
     /* ---------------- docs & layout ---------------- */
     const v = (x: any, d: string) => (has(x) ? esc(x) : d);
-    const PAGE = { land: { w: 1123, h: 794, ch: 794 - 138 - 54 }, port: { w: 794, h: 1123 } };
+    const PAGE = { land: { w: 1123, h: 794, ch: 580 }, port: { w: 794, h: 1123, ch: 940 } };
 
     function header(k: string) {
       const d = S[k];
@@ -2679,9 +2679,12 @@ export default function App() {
             const showTbl = isChartTableShown(i);
             const tblHtml = showTbl ? chartCompanionTableHtml(i, c) : '';
             B.push({
+              chart: true,
+              showTbl,
+              chartIndex: i,
               html: `<div class="chart-recharts-card" data-chart-index="${i}">
                 ${tblHtml}
-                <div class="interactive-chart-mount" data-chart-index="${i}" style="width:100%;min-height:265px;"></div>
+                <div class="interactive-chart-mount" data-chart-index="${i}" style="width:100%;height:270px;"></div>
               </div>`
             });
           });
@@ -2699,6 +2702,7 @@ export default function App() {
     function paginate(blocks: any[], H: number) {
       const m = $('#measure');
       m.style.width = 1123 - 152 + 'px';
+      m.className = 'doc';
       blocks.forEach((b) => {
         if (b.table) {
           m.innerHTML = `<table class="${b.cls}">${b.cg}${b.rows.join('')}</table>`;
@@ -2708,10 +2712,14 @@ export default function App() {
           b.base = Math.max(0, tb.getBoundingClientRect().height - b.h.reduce((a: number, c: number) => a + c, 0)) + 2;
         } else {
           m.innerHTML = b.html;
-          b.hh = m.getBoundingClientRect().height;
+          b.hh = Math.ceil(m.getBoundingClientRect().height);
+          if (b.chart) {
+            b.hh = Math.max(b.hh, b.showTbl ? 480 : 285);
+          }
         }
       });
       m.innerHTML = '';
+      m.className = '';
       const first = (b: any) => (b.table ? b.base + b.h[0] + (b.h[1] || 0) : b.hh);
       const pages: any[][] = [[]];
       let used = 0;
@@ -2747,7 +2755,12 @@ export default function App() {
             flush();
             next();
             rows = [];
-            h = b.base;
+            if (b.rows.length > 1 && r > 0) {
+              rows.push(b.rows[0]);
+              h = b.base + b.h[0];
+            } else {
+              h = b.base;
+            }
           }
           rows.push(b.rows[r]);
           h += b.h[r];
@@ -2759,8 +2772,20 @@ export default function App() {
 
     function docPages(k: 'monthly' | 'final') {
       const pages = paginate(docBlocks(k), PAGE.land.ch);
+      const totalPages = pages.length;
       return pages
-        .map((p) => `<div class="page land">${header(k)}<div class="content doc">${p.join('')}</div></div>`)
+        .map(
+          (p, idx) => `
+          <div class="page land" data-page-idx="${idx + 1}" data-page-total="${totalPages}">
+            ${header(k)}
+            <div class="content doc">${p.join('')}</div>
+            <div class="doc-page-footer">
+              <span class="doc-footer-title">${esc(recTitle(k, S[k]))}</span>
+              <span class="doc-footer-page">صفحة ${idx + 1} من ${totalPages}</span>
+            </div>
+          </div>
+        `
+        )
         .join('');
     }
 
