@@ -1413,7 +1413,7 @@ export default function App() {
       <fieldset><legend>الهدف من البرنامج</legend>${ta('program.goalsText', 'سطر واحد لكل نقطة', 4)}</fieldset>
       <fieldset><legend>الأثر المتوقع (النتائج)</legend>${ta('program.impactText', 'سطر واحد لكل نقطة', 5)}</fieldset>
       <fieldset><legend>الشواهد (اختياري)</legend>${evidenceForm()}${inp('program.websiteText', 'نص أسفل الصفحة')}</fieldset>
-      <p class="hint">💡 ملف Word الناتج يحوي صورة طبق الأصل من التصميم، متبوعة بنسخة نصية قابلة للتعديل من نفس البيانات.</p>`;
+      <p class="hint">💡 ملف Word الناتج يطابق تصميم التقرير بدقة في صفحة واحدة مرتبة دون أي إضافات.</p>`;
     }
 
     function evidenceForm() {
@@ -4371,7 +4371,13 @@ export default function App() {
         } catch (err: any) {
           busy(false);
           console.error(err);
-          toast('تعذّر تسجيل الدخول عبر Google: ' + (err?.message || 'خطأ غير معروف'));
+          const code = err?.code || '';
+          let msg = 'تعذّر تسجيل الدخول عبر Google';
+          if (code.includes('unauthorized-domain')) msg = 'هذا النطاق غير مضاف في النطاقات المسموح بها (Authorized domains) في Firebase';
+          else if (code.includes('popup-closed-by-user')) msg = 'تم إغلاق نافذة تسجيل الدخول قبل إكمالها';
+          else if (code.includes('popup-blocked')) msg = 'المتصفح منع النافذة المنبثقة، يرجى السماح بها والمحاولة مجددًا';
+          else if (err?.message) msg += ': ' + err.message;
+          toast(msg);
         }
       });
 
@@ -4392,7 +4398,8 @@ export default function App() {
           console.error(err);
           const code = err?.code || '';
           let msg = 'تعذّر تسجيل الدخول بالبريد';
-          if (code.includes('user-not-found') || code.includes('invalid-credential')) msg = 'بيانات الدخول غير صحيحة أو الحساب غير موجود';
+          if (code.includes('operation-not-allowed')) msg = 'الدخول بالبريد وكلمة المرور غير مفعّل في Firebase بعد؛ استخدم «المتابعة باستخدام حساب Google» أعلاه أو فعّله من لوحة Firebase';
+          else if (code.includes('user-not-found') || code.includes('invalid-credential')) msg = 'بيانات الدخول غير صحيحة أو الحساب غير موجود';
           else if (code.includes('wrong-password')) msg = 'كلمة المرور غير صحيحة';
           else if (code.includes('invalid-email')) msg = 'صيغة البريد الإلكتروني غير صحيحة';
           else if (err?.message) msg += ': ' + err.message;
@@ -4421,8 +4428,10 @@ export default function App() {
           console.error(err);
           const code = err?.code || '';
           let msg = 'تعذّر إنشاء الحساب';
-          if (code.includes('email-already-in-use')) msg = 'هذا البريد مسجل مسبقًا، اضغط «تسجيل الدخول»';
+          if (code.includes('operation-not-allowed')) msg = 'التسجيل بالبريد وكلمة المرور غير مفعّل في Firebase بعد؛ استخدم «المتابعة باستخدام حساب Google» أعلاه أو فعّله من لوحة Firebase';
+          else if (code.includes('email-already-in-use')) msg = 'هذا البريد مسجل مسبقًا، اضغط «تسجيل الدخول»';
           else if (code.includes('weak-password')) msg = 'كلمة المرور ضعيفة، يرجى اختيار كلمة مرور أقوى';
+          else if (code.includes('invalid-email')) msg = 'صيغة البريد الإلكتروني غير صحيحة';
           else if (err?.message) msg += ': ' + err.message;
           toast(msg);
         }
@@ -5461,6 +5470,37 @@ export default function App() {
       await saveFile(name, pdf.output('blob'));
     }
 
+    async function imgToPngInfo(src: string): Promise<{ bytes: Uint8Array; width: number; height: number } | null> {
+      if (!src) return null;
+      return new Promise((resolve) => {
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+        img.onload = () => {
+          try {
+            const natW = img.naturalWidth || img.width || 400;
+            const natH = img.naturalHeight || img.height || 300;
+            const cv = document.createElement('canvas');
+            cv.width = natW;
+            cv.height = natH;
+            const ctx = cv.getContext('2d');
+            if (!ctx) {
+              resolve(null);
+              return;
+            }
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, natW, natH);
+            ctx.drawImage(img, 0, 0, natW, natH);
+            const pngUrl = cv.toDataURL('image/png');
+            resolve({ bytes: dataUrlBytes(pngUrl), width: natW, height: natH });
+          } catch (e) {
+            resolve(null);
+          }
+        };
+        img.onerror = () => resolve(null);
+        img.src = src;
+      });
+    }
+
     async function exportProgramWord() {
       const D = (window as any).docx;
       if (!D) {
@@ -5473,284 +5513,815 @@ export default function App() {
       renderPreview();
       const canvas = await snap($('#report'));
       const p = S.program;
-      const { Document, Packer, Paragraph, TextRun, Table, TableRow, TableCell, WidthType, ImageRun, ShadingType, AlignmentType } = D;
-      const run = (t: string, o: any = {}) =>
-        new TextRun({
-          text: String(t ?? ''),
-          rightToLeft: true,
-          font: 'Tahoma',
-          size: o.size || 24,
-          bold: !!o.bold,
-          color: o.color
-        });
-      const para = (t: string, o: any = {}) =>
-        new Paragraph({
-          bidirectional: true,
-          spacing: { after: o.after ?? 80, before: o.before || 0 },
-          shading: o.fill ? { fill: o.fill, type: ShadingType.CLEAR, color: 'auto' } : undefined,
-          children: [run(t, o)]
-        });
-      const cell = (t: string, label: boolean) =>
-        new TableCell({
-          children: [para(t, label ? { bold: true, color: '0E5E5A', after: 0 } : { after: 0 })],
-          shading: label ? { fill: 'EFE9D8', type: ShadingType.CLEAR, color: 'auto' } : undefined,
-          width: { size: label ? 30 : 70, type: WidthType.PERCENTAGE },
-          margins: { top: 80, bottom: 80, left: 120, right: 120 }
-        });
-      const w = 600;
-      const h = Math.round((canvas.height * w) / canvas.width);
-      const rows = [
-        ['اسم البرنامج', p.progName],
-        ['مجال البرنامج', p.progField],
-        ['الجهة المنفذة', p.execOrg],
-        ['الجهة الداعمة', p.supportOrg],
-        ['تاريخ البرنامج', progDateText(p)],
-        ['مدة البرنامج', progDurOf(p)],
-        ['المستهدفون', p.targetGroup],
-        ['عدد المستفيدين', p.beneficiaryCount],
-        ['عدد الطلبة الموهوبين', p.giftedCount]
-      ];
+      const { Document, Packer, Paragraph, ImageRun, AlignmentType } = D;
+
+      // Fit cleanly onto a single A4 portrait page (printable ~720x1020 px at 96dpi) with no extra pages or extra text
+      const maxW = 710;
+      const maxH = 1015;
+      const ratio = Math.min(maxW / canvas.width, maxH / canvas.height);
+      const w = Math.round(canvas.width * ratio);
+      const h = Math.round(canvas.height * ratio);
+
       const doc = new Document({
         sections: [
           {
-            properties: { page: { margin: { top: 700, bottom: 700, left: 700, right: 700 } } },
+            properties: {
+              page: {
+                size: { width: 11906, height: 16838 },
+                margin: { top: 360, bottom: 360, left: 360, right: 360 }
+              }
+            },
             children: [
               new Paragraph({
                 alignment: AlignmentType.CENTER,
+                spacing: { before: 0, after: 0 },
                 children: [
                   new ImageRun({
                     data: dataUrlBytes(canvas.toDataURL('image/png')),
                     transformation: { width: w, height: h }
                   })
                 ]
-              }),
-              para('نسخة نصية قابلة للتعديل', { bold: true, size: 30, color: '0E5E5A', before: 240, after: 160 }),
-              new Table({
-                visuallyRightToLeft: true,
-                width: { size: 100, type: WidthType.PERCENTAGE },
-                rows: rows.map(([k, val]) => new TableRow({ children: [cell(k, true), cell(val || '', false)] }))
-              }),
-              para('الهدف من البرنامج', { bold: true, color: 'FFFFFF', fill: '0E5E5A', before: 240 }),
-              ...lines(p.goalsText).map((t) => para('• ' + t)),
-              para('الأثر الذي تركه البرنامج (النتائج المتوقعة)', {
-                bold: true,
-                color: 'FFFFFF',
-                fill: '3B3B57',
-                before: 240
-              }),
-              ...lines(p.impactText).map((t) => para('• ' + t)),
-              ...[
-                [1, p.ev1Type !== 'image' && p.evidenceLink],
-                [2, p.evLayout === '2' && p.ev2Type !== 'image' && p.ev2Link]
-              ]
-                .filter((x) => has(x[1]))
-                .map(([n, u]) => para(evLabelOf(p, n as number) + ': ' + u, { before: 120 })),
-              ...((p.evLayout || 'ev+data') === 'ev+data' && has(p.dataLink)
-                ? [para('تحليل البيانات: ' + p.dataLink)]
-                : [])
+              })
             ]
           }
         ]
       });
       const blob = await Packer.toBlob(doc);
       busy(false);
-      await saveFile('تقرير_البرنامج.docx', blob);
-    }
-
-    function wtext(s: string) {
-      return xesc(s).replace(/\r?\n/g, '</w:t><w:br/><w:t xml:space="preserve">');
-    }
-
-    function fillRows(xml: string, marker: string, n: number, fn: (k: number) => any) {
-      const m = '{{' + marker + '}}';
-      const i = xml.indexOf(m);
-      if (i < 0) return xml;
-      const s = Math.max(xml.lastIndexOf('<w:tr ', i), xml.lastIndexOf('<w:tr>', i));
-      const e = xml.indexOf('</w:tr>', i) + 7;
-      const tpl = xml
-        .slice(s, e)
-        .replace(m, '')
-        .replace(/ w14:paraId="[^"]*"/g, '')
-        .replace(/ w14:textId="[^"]*"/g, '');
-      let out = '';
-      for (let k = 0; k < n; k++) {
-        const vals = fn(k);
-        out += tpl.replace(/\{\{(\w+)\}\}/g, (_, t) => (vals[t] != null ? wtext(vals[t]) : ''));
-      }
-      return xml.slice(0, s) + out + xml.slice(e);
-    }
-
-    function gradeVals(prefix: string, arr: string[], ph: string) {
-      const o: Record<string, string> = {};
-      const ss = stageSums(arr);
-      arr.forEach((x, i) => (o[`${prefix}_g${i}`] = has(x) ? x : '00'));
-      ss.s.forEach((x, i) => (o[`${prefix}_s${i}`] = ss.any ? String(x) : ph));
-      o[`${prefix}_t`] = ss.any ? String(ss.t) : ph;
-      return o;
-    }
-
-    function inlinePic(rid: string, n: number, cx: number, cy: number) {
-      return `<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${cx}" cy="${cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="${9100 + n}" name="Chart ${n}"/><wp:cNvGraphicFramePr><a:graphicFrameLocks xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="${9100 + n}" name="chart${n}.png"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="${rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>`;
+      const fileName = fname(p.progName ? `تقرير_البرنامج - ${p.progName}` : 'تقرير_البرنامج') + '.docx';
+      await saveFile(fileName, blob);
+      toast('تم تحميل ملف Word لتقرير البرنامج بنجاح ✅');
     }
 
     async function exportDocx(k: 'monthly' | 'final') {
-      const JSZipLib = (window as any).JSZip;
-      if (!JSZipLib) {
+      const D = (window as any).docx;
+      if (!D) {
         toast('مكتبة Word لم تُحمّل، تحقق من الاتصال');
         return;
       }
       busy(true, 'جارٍ تجهيز ملف Word…');
       setStatus('جارٍ تجهيز ملف Word...');
-      const zip = await JSZipLib.loadAsync(TPL[k], { base64: true });
-      let doc = await zip.file('word/document.xml').async('string');
-      let hdr = await zip.file('word/header1.xml').async('string');
-      let rels = await zip.file('word/_rels/document.xml.rels').async('string');
-      let ct = await zip.file('[Content_Types].xml').async('string');
+      await ensureFonts();
+
+      const {
+        Document,
+        Packer,
+        Paragraph,
+        TextRun,
+        Table,
+        TableRow,
+        TableCell,
+        Header,
+        Footer,
+        ImageRun,
+        PageOrientation,
+        PageNumber,
+        AlignmentType,
+        WidthType,
+        ShadingType,
+        BorderStyle,
+        VerticalAlign
+      } = D;
+
       const d = S[k];
       const P = S.profile;
-      const progs = d.programs;
-      const t = totals(progs);
-      const hideProgs = isTableHidden(k, 'progs');
-      doc = fillRows(doc, 'ROW_P', Math.max(14, progs.length), (i) => {
-        const p = hideProgs ? null : progs[i];
-        return p
-          ? {
-              p_n: i + 1,
-              p_name: p.name,
-              p_field: p.field,
-              p_mode: p.mode,
-              p_time: p.time,
-              p_stage: p.stage,
-              p_gender: p.gender,
-              p_ben: p.ben,
-              p_gifted: p.gifted,
-              p_date: p.date,
-              p_dur: p.dur
-            }
-          : { p_n: i + 1 };
-      });
-      const hideInits = isTableHidden(k, 'inits');
-      doc = fillRows(doc, 'ROW_I', Math.max(5, d.inits.length), (i) => {
-        const x = hideInits ? null : d.inits[i];
-        return x ? { i_n: i + 1, i_org: x.org, i_goal: x.goal } : { i_n: i + 1 };
-      });
-      if (k === 'final') {
-        const hideStudents = isTableHidden(k, 'students');
-        const st = hideStudents ? [] : (d as FinalReport).students;
-        const R = Math.max(15, Math.ceil(st.length / 2));
-        doc = fillRows(doc, 'ROW_S', R, (i) => {
-          const a = st[i] || {};
-          const b = st[R + i] || {};
-          return {
-            sa_n: i + 1,
-            sa_name: a.name || '',
-            sa_id: a.id || '',
-            sa_prog: a.prog || '',
-            sb_n: R + i + 1,
-            sb_name: b.name || '',
-            sb_id: b.id || '',
-            sb_prog: b.prog || ''
-          };
+      const cal = (d as any).cal || 'h';
+      const hCal = (d as any).h_cal || 'h';
+      const suf = cal === 'g' ? 'م' : 'هـ';
+      const vPlain = (val: any, fb: string) => (has(val) ? String(val).trim() : fb);
+
+      const CONTENT_W = 15398; // A4 Landscape 16838 - 720*2 margins (in DXA)
+      const FONT = 'Sakkal Majalla';
+      const thinBorder = { style: BorderStyle.SINGLE, size: 4, color: '8FAADC' };
+      const cellBorders = { top: thinBorder, bottom: thinBorder, left: thinBorder, right: thinBorder };
+      const noBorder = { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' };
+      const noBorders = { top: noBorder, bottom: noBorder, left: noBorder, right: noBorder };
+
+      const mkRun = (text: string, opts: any = {}) =>
+        new TextRun({
+          text: String(text ?? ''),
+          rightToLeft: true,
+          font: opts.font || FONT,
+          size: opts.size || 24,
+          bold: !!opts.bold,
+          underline: opts.underline ? {} : undefined,
+          color: opts.color || '000000'
         });
-        const hideCharts = isTableHidden(k, 'charts');
-        const charts = hideCharts ? [] : chartData();
-        for (let n = 1; n <= 7; n++) {
-          const c = charts[n - 1];
-          const marker = `<w:r><w:t>{{CHART_${n}}}</w:t></w:r>`;
-          if (!c) {
-            doc = doc.replace(marker, '');
-            continue;
-          }
-          const showTbl = isChartTableShown(n - 1);
-          zip.file(`word/media/chart${n}.png`, dataUrlBytes(chartPNG(c, showTbl)));
-          rels = rels.replace(
-            '</Relationships>',
-            `<Relationship Id="rIdCh${n}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/chart${n}.png"/></Relationships>`
+
+      const mkLinesPara = (text: string, opts: any = {}) => {
+        const parts = String(text ?? '').split(/\r?\n/);
+        const children: any[] = [];
+        parts.forEach((line, idx) => {
+          if (idx > 0) children.push(new TextRun({ break: 1 }));
+          children.push(mkRun(line, opts));
+        });
+        return new Paragraph({
+          bidirectional: true,
+          alignment: opts.align || AlignmentType.CENTER,
+          keepNext: !!opts.keepNext,
+          spacing: { before: opts.before ?? 20, after: opts.after ?? 20, line: opts.line ?? 240 },
+          children
+        });
+      };
+
+      const mkCell = (text: string, opts: any = {}) =>
+        new TableCell({
+          columnSpan: opts.colSpan || 1,
+          width: opts.width ? { size: opts.width, type: WidthType.DXA } : undefined,
+          verticalAlign: VerticalAlign.CENTER,
+          shading: opts.fill ? { fill: opts.fill, type: ShadingType.CLEAR, color: 'auto' } : undefined,
+          borders: opts.borders || cellBorders,
+          margins: { top: opts.padY ?? 55, bottom: opts.padY ?? 55, left: 75, right: 75 },
+          children: opts.children || [
+            mkLinesPara(text, {
+              size: opts.size || 22,
+              bold: opts.bold,
+              color: opts.color || '000000',
+              align: opts.align || AlignmentType.CENTER,
+              before: 0,
+              after: 0
+            })
+          ]
+        });
+
+      const scaleWidths = (weights: number[], total = CONTENT_W) => {
+        const sumW = weights.reduce((a, b) => a + b, 0);
+        const widths = weights.map((w) => Math.floor((w / sumW) * total));
+        const diff = total - widths.reduce((a, b) => a + b, 0);
+        widths[widths.length - 1] += diff;
+        return widths;
+      };
+
+      // Official Ministry Header repeated on every page
+      const logoInfo = await imgToPngInfo(P.logo || MOE_LOGO);
+      let logoRun: any = mkRun('وزارة التعليم', { bold: true, color: '05ABA3', size: 24 });
+      if (logoInfo) {
+        const lh = 66;
+        const lw = Math.min(180, Math.max(40, Math.round((logoInfo.width / logoInfo.height) * lh)));
+        logoRun = new ImageRun({ data: logoInfo.bytes, transformation: { width: lw, height: lh } });
+      }
+      const hDateStr = d.h_date ? fmtReportDate(d.h_date, hCal) : '';
+      const hdrWidths = scaleWidths([36, 28, 36]);
+      const docHeader = new Header({
+        children: [
+          new Table({
+            visuallyRightToLeft: true,
+            width: { size: CONTENT_W, type: WidthType.DXA },
+            columnWidths: hdrWidths,
+            borders: {
+              top: noBorder,
+              bottom: { style: BorderStyle.SINGLE, size: 6, color: '05ABA3' },
+              left: noBorder,
+              right: noBorder,
+              insideHorizontal: noBorder,
+              insideVertical: noBorder
+            },
+            rows: [
+              new TableRow({
+                children: [
+                  new TableCell({
+                    width: { size: hdrWidths[0], type: WidthType.DXA },
+                    verticalAlign: VerticalAlign.CENTER,
+                    borders: noBorders,
+                    margins: { top: 0, bottom: 60, left: 40, right: 40 },
+                    children: [
+                      mkLinesPara(
+                        'المملكة العربية السعودية\nوزارة التعليم\nالإدارة العامة للتعليم بمنطقة الرياض\nالمساعد للشؤون التعليمية\nإدارة تنمية القدرات/ قسم الموهوبين',
+                        { size: 20, bold: true, color: '05ABA3', align: AlignmentType.CENTER, before: 0, after: 0, line: 220 }
+                      )
+                    ]
+                  }),
+                  new TableCell({
+                    width: { size: hdrWidths[1], type: WidthType.DXA },
+                    verticalAlign: VerticalAlign.CENTER,
+                    borders: noBorders,
+                    margins: { top: 0, bottom: 60, left: 40, right: 40 },
+                    children: [
+                      new Paragraph({
+                        alignment: AlignmentType.CENTER,
+                        spacing: { before: 0, after: 0 },
+                        children: [logoRun]
+                      })
+                    ]
+                  }),
+                  new TableCell({
+                    width: { size: hdrWidths[2], type: WidthType.DXA },
+                    verticalAlign: VerticalAlign.CENTER,
+                    borders: noBorders,
+                    margins: { top: 0, bottom: 60, left: 40, right: 40 },
+                    children: [
+                      mkLinesPara(
+                        `الرقــــــــــــم: ${d.h_no || ''}\nالتاريــــــــخ: ${hDateStr || d.h_date || ''}\nالمشفوعات: ${d.h_att || ''}`,
+                        { size: 22, bold: true, color: '05ABA3', align: AlignmentType.RIGHT, before: 0, after: 0, line: 250 }
+                      )
+                    ]
+                  })
+                ]
+              })
+            ]
+          })
+        ]
+      });
+
+      const reportDocTitle = recTitle(k, d);
+      const footerChildren: any[] = [
+        mkRun(`${reportDocTitle}   |   `, { size: 18, color: '0E5E5A', bold: true }),
+        mkRun('صفحة ', { size: 18, color: '475569' })
+      ];
+      if (PageNumber && PageNumber.CURRENT) {
+        footerChildren.push(new TextRun({ children: [PageNumber.CURRENT], font: FONT, size: 18, bold: true, color: '475569' }));
+        footerChildren.push(mkRun(' من ', { size: 18, color: '475569' }));
+        footerChildren.push(new TextRun({ children: [PageNumber.TOTAL_PAGES], font: FONT, size: 18, bold: true, color: '475569' }));
+      }
+      const docFooter = new Footer({
+        children: [
+          new Paragraph({
+            bidirectional: true,
+            alignment: AlignmentType.CENTER,
+            spacing: { before: 40, after: 0 },
+            border: { top: { style: BorderStyle.SINGLE, size: 4, color: 'CBD5E1' } },
+            children: footerChildren
+          })
+        ]
+      });
+
+      const body: any[] = [];
+
+      // Document Title & Subtitle
+      if (k === 'monthly') {
+        const dMonth = S.monthly;
+        const fromStr = dMonth.from ? fmtReportDate(dMonth.from, cal, false) : cal === 'g' ? '00/00/2026' : '00/00/1448';
+        const toStr = dMonth.to ? fmtReportDate(dMonth.to, cal, false) : cal === 'g' ? '00/00/2026' : '00/ 00/1448';
+        const yr = cal === 'g' ? '2026م' : '1448هـ';
+        body.push(
+          mkLinesPara(
+            `تقرير شهر (${vPlain(dMonth.month, '..........')}) لمركز الموهوبين والموهوبات (بـــــ ${vPlain(P.center, '..........')}) لعام ${yr}`,
+            { size: 32, bold: true, underline: true, color: '4472C4', align: AlignmentType.CENTER, before: 60, after: 60 }
+          )
+        );
+        body.push(
+          mkLinesPara(
+            `الفصل الدراسي ${vPlain(dMonth.semester, '..........')}    الفترة من ${fromStr}${suf} إلى ${toStr}${suf}`,
+            { size: 28, bold: true, color: '4472C4', align: AlignmentType.CENTER, before: 0, after: 140 }
+          )
+        );
+      } else {
+        const fYr = cal === 'g' ? '2026م' : '1448هـ';
+        body.push(
+          mkLinesPara(
+            `التقرير الختامي لمركز الموهوبين بــــــــــ ${vPlain(P.center, '....................')} للعام الدراسي ${fYr}`,
+            { size: 32, bold: true, underline: true, color: '4472C4', align: AlignmentType.CENTER, before: 60, after: 140 }
+          )
+        );
+      }
+
+      const ords = ['أولاً', 'ثانيًا', 'ثالثًا', 'رابعًا', 'خامسًا', 'سادسًا', 'سابعًا', 'ثامنًا', 'تاسعًا', 'عاشرًا'];
+      let ordIdx = 0;
+      const nextOrd = () => ords[ordIdx++] || `${ordIdx} -`;
+
+      const pushHeading = (txt: string) => {
+        body.push(
+          mkLinesPara(txt, {
+            size: 28,
+            bold: true,
+            color: '0070C0',
+            align: AlignmentType.RIGHT,
+            keepNext: true,
+            before: 180,
+            after: 60
+          })
+        );
+      };
+
+      const pushBullet = (txt: string) => {
+        body.push(
+          mkLinesPara('• ' + txt, {
+            size: 24,
+            bold: false,
+            color: '1F2D2D',
+            align: AlignmentType.RIGHT,
+            keepNext: true,
+            before: 20,
+            after: 60
+          })
+        );
+      };
+
+      // Helper for 10-column Grade Tables (Indicator, Student Satisfaction, Parent Satisfaction)
+      const buildGradeDocxTable = (arr: string[], label: string, ph = '000', caption = '') => {
+        const ss = stageSums(arr);
+        const z = (x: any) => (ss.any ? String(x) : ph);
+        const gWidths = scaleWidths(GCOLS);
+        const rows: any[] = [];
+        if (caption) {
+          rows.push(
+            new TableRow({
+              cantSplit: true,
+              children: [
+                mkCell(caption, {
+                  colSpan: 10,
+                  width: CONTENT_W,
+                  fill: 'DEEAF6',
+                  bold: true,
+                  size: 22,
+                  align: AlignmentType.CENTER
+                })
+              ]
+            })
           );
-          doc = doc.replace(marker, inlinePic(`rIdCh${n}`, n, 5760000, showTbl ? 3360000 : 2496000));
+        }
+        rows.push(
+          new TableRow({
+            tableHeader: !caption,
+            cantSplit: true,
+            children: [
+              mkCell('المرحلة', { width: gWidths[0], fill: 'DEEAF6', bold: true, size: 22 }),
+              ...STAGES.map((stName, si) =>
+                mkCell(stName, {
+                  colSpan: 3,
+                  width: gWidths[1 + si * 3] + gWidths[2 + si * 3] + gWidths[3 + si * 3],
+                  fill: 'DEEAF6',
+                  bold: true,
+                  size: 22
+                })
+              )
+            ]
+          })
+        );
+        const gradeLabels = ['صف 4', 'صف 5', 'صف 6', 'صف 1', 'صف 2', 'صف 3', 'صف 1', 'صف 2', 'صف 3'];
+        rows.push(
+          new TableRow({
+            cantSplit: true,
+            children: [
+              mkCell('الصف', { width: gWidths[0], fill: 'DEEAF6', bold: true, size: 22 }),
+              ...gradeLabels.map((gl, gi) => mkCell(gl, { width: gWidths[gi + 1], fill: 'DEEAF6', bold: true, size: 21 }))
+            ]
+          })
+        );
+        rows.push(
+          new TableRow({
+            cantSplit: true,
+            children: [
+              mkCell(label, { width: gWidths[0], fill: 'DEEAF6', bold: true, size: 21 }),
+              ...arr.map((val, gi) => mkCell(has(val) ? String(val) : '00', { width: gWidths[gi + 1], size: 22 }))
+            ]
+          })
+        );
+        rows.push(
+          new TableRow({
+            cantSplit: true,
+            children: [
+              mkCell('المجموع الكلي لكل مرحلة', { width: gWidths[0], fill: 'DEEAF6', bold: true, size: 21 }),
+              ...ss.s.map((val, si) =>
+                mkCell(z(val), {
+                  colSpan: 3,
+                  width: gWidths[1 + si * 3] + gWidths[2 + si * 3] + gWidths[3 + si * 3],
+                  bold: true,
+                  size: 22
+                })
+              )
+            ]
+          })
+        );
+        rows.push(
+          new TableRow({
+            cantSplit: true,
+            children: [
+              mkCell('المجموع الكلي', { width: gWidths[0], fill: 'DEEAF6', bold: true, size: 22 }),
+              mkCell(z(ss.t), {
+                colSpan: 9,
+                width: CONTENT_W - gWidths[0],
+                bold: true,
+                size: 23,
+                fill: 'F8FAFC'
+              })
+            ]
+          })
+        );
+        return new Table({
+          visuallyRightToLeft: true,
+          width: { size: CONTENT_W, type: WidthType.DXA },
+          columnWidths: gWidths,
+          rows
+        });
+      };
+
+      // 1. Programs Table
+      if (!isTableHidden(k, 'progs')) {
+        pushHeading(`${nextOrd()}: البرامج الإثرائية المنفذة:`);
+        const progs = d.programs || [];
+        const t = totals(progs);
+        const nRows = Math.max(14, progs.length);
+        const pWidths = scaleWidths(PCOLS);
+        const pHeaders = [
+          'م',
+          'اسم البرنامج',
+          'المجال',
+          'عن بعد / حضوري',
+          'صباحي / مسائي',
+          'المرحلة',
+          'الفئة المستهدفة بنين / بنات',
+          'عدد المستفيدين',
+          'عدد المستفيدين من المصنفين (استثنائي، موهوب)',
+          'تاريخ التنفيذ من - إلى',
+          'مدة التنفيذ'
+        ];
+        const pRows: any[] = [
+          new TableRow({
+            tableHeader: true,
+            cantSplit: true,
+            children: pHeaders.map((hTxt, ci) =>
+              mkCell(hTxt, { width: pWidths[ci], fill: ci < 6 ? 'DAE9F7' : 'DEEAF6', bold: true, size: 20 })
+            )
+          })
+        ];
+        for (let i = 0; i < nRows; i++) {
+          const p = progs[i] || ({} as any);
+          const valsRow = [
+            String(i + 1),
+            p.name || '',
+            p.field || '',
+            p.mode || '',
+            p.time || '',
+            p.stage || '',
+            p.gender || '',
+            p.ben || '',
+            p.gifted || '',
+            p.date || '',
+            p.dur || ''
+          ];
+          pRows.push(
+            new TableRow({
+              cantSplit: true,
+              children: valsRow.map((cellTxt, ci) =>
+                mkCell(cellTxt, {
+                  width: pWidths[ci],
+                  bold: ci === 0,
+                  size: 20,
+                  align: ci === 1 ? AlignmentType.RIGHT : AlignmentType.CENTER
+                })
+              )
+            })
+          );
+        }
+        pRows.push(
+          new TableRow({
+            cantSplit: true,
+            children: [
+              mkCell(`مجموع عدد البرامج المنفذة: (${t.n ? t.n : '00'})`, {
+                colSpan: 2,
+                width: pWidths[0] + pWidths[1],
+                fill: 'F1F5F9',
+                bold: true,
+                size: 21,
+                align: AlignmentType.RIGHT
+              }),
+              mkCell(
+                `مجموع عدد الطلبة الحاصلين على رعاية في البرامج: (${t.n ? t.ben : '00'})\nمجموع عدد الطلبة المصنفين (استثنائي، موهوب) والحاصلين على رعاية في البرامج: (${t.n ? t.gifted : '00'})`,
+                {
+                  colSpan: 9,
+                  width: CONTENT_W - pWidths[0] - pWidths[1],
+                  fill: 'F1F5F9',
+                  bold: true,
+                  size: 21,
+                  align: AlignmentType.RIGHT
+                }
+              )
+            ]
+          })
+        );
+        body.push(
+          new Table({
+            visuallyRightToLeft: true,
+            width: { size: CONTENT_W, type: WidthType.DXA },
+            columnWidths: pWidths,
+            rows: pRows
+          })
+        );
+      }
+
+      // 2. Indicator Table
+      if (!isTableHidden(k, 'ind')) {
+        pushHeading(`${nextOrd()}: عدد الطلبة الذين تم احتسابهم في قيمة المؤشر وأكملوا 20 ساعة حضوري أو 40 ساعة عن بعد`);
+        pushBullet('خاص بعدد المستهدفين من الطلبة المصنفين "إستثنائي، موهوب" من مقياس القدرات العقلية المتعدد "مقياس موهبة".');
+        body.push(buildGradeDocxTable(d.ind, 'عدد المصنفين موهوبين', '000'));
+      }
+
+      // 3. Students Table (Final Only)
+      if (k === 'final' && !isTableHidden(k, 'students')) {
+        pushHeading(`${nextOrd()}: أسماء الطلبة المصنفين "استثنائي، موهوب" حسب قوائم مقياس موهبة والذين تم رعايتهم خلال العام.`);
+        const st = (d as FinalReport).students || [];
+        const R = Math.max(15, Math.ceil(st.length / 2));
+        const sWidths = scaleWidths([453, 3233, 1813, 1813, 448, 3174, 1813, 1813]);
+        const sHeaders = ['م', 'أسماء الطلبة', 'رقم السجل المدني', 'اسم البرنامج', 'م', 'أسماء الطلبة', 'رقم السجل المدني', 'اسم البرنامج'];
+        const sRows: any[] = [
+          new TableRow({
+            tableHeader: true,
+            cantSplit: true,
+            children: sHeaders.map((hTxt, ci) => mkCell(hTxt, { width: sWidths[ci], fill: 'DEEAF6', bold: true, size: 21 }))
+          })
+        ];
+        for (let i = 0; i < R; i++) {
+          const a = st[i] || ({} as any);
+          const b = st[R + i] || ({} as any);
+          const rowVals = [String(i + 1), a.name || '', a.id || '', a.prog || '', String(R + i + 1), b.name || '', b.id || '', b.prog || ''];
+          sRows.push(
+            new TableRow({
+              cantSplit: true,
+              children: rowVals.map((val, ci) =>
+                mkCell(val, {
+                  width: sWidths[ci],
+                  bold: ci === 0 || ci === 4,
+                  size: 20,
+                  align: ci === 1 || ci === 5 ? AlignmentType.RIGHT : AlignmentType.CENTER
+                })
+              )
+            })
+          );
+        }
+        body.push(
+          new Table({
+            visuallyRightToLeft: true,
+            width: { size: CONTENT_W, type: WidthType.DXA },
+            columnWidths: sWidths,
+            rows: sRows
+          })
+        );
+      }
+
+      // 4. Satisfaction Tables
+      if (!isTableHidden(k, 'sat')) {
+        pushHeading(`${nextOrd()}: قياس رضاء المستفيد (الطالب/ الطالبة، ولي الأمر).`);
+        pushBullet('يتم قياس رضا المستفيد بعد كل برنامج إثرائي ينفذ (حضوري، عن بعد).');
+        body.push(
+          buildGradeDocxTable(
+            d.sst,
+            'عدد المستفيدين والمصنفين من "مقياس موهبة"',
+            '000',
+            'قياس رضا المستفيد (الطالب/ الطالبة) — يرسل للطلبة المصنفين موهوبين وحضروا البرامج الإثرائية وتصل الردود مباشرة لقسم الموهوبين'
+          )
+        );
+        body.push(new Paragraph({ spacing: { before: 100, after: 40 }, children: [] }));
+        pushBullet('يتم قياس رضا المستفيد بعد كل برنامج إثرائي ينفذ (حضوري، عن بعد)');
+        body.push(
+          buildGradeDocxTable(
+            d.spr,
+            'عدد أولياء أمور الطلبة المصنفين',
+            '00',
+            'قياس رضا (ولي الأمر) — يرسل لأولياء أمور الطلبة وتصل الردود مباشرة لقسم الموهوبين'
+          )
+        );
+      }
+
+      // 5. Initiatives & Partners Table
+      if (!isTableHidden(k, 'inits')) {
+        pushHeading(`${nextOrd()}: المبادرات والجهات المتعاونة:`);
+        const list = d.inits || [];
+        const nInit = Math.max(5, list.length);
+        const iWidths = scaleWidths([450, 3600, 11348]);
+        const iRows: any[] = [
+          new TableRow({
+            tableHeader: true,
+            cantSplit: true,
+            children: [
+              mkCell('م', { width: iWidths[0], fill: 'DEEAF6', bold: true, size: 22 }),
+              mkCell('الجهة', { width: iWidths[1], fill: 'DEEAF6', bold: true, size: 22 }),
+              mkCell('الهدف من الشراكة أو المبادرة', { width: iWidths[2], fill: 'DEEAF6', bold: true, size: 22 })
+            ]
+          })
+        ];
+        for (let i = 0; i < nInit; i++) {
+          const item = list[i] || ({} as any);
+          iRows.push(
+            new TableRow({
+              cantSplit: true,
+              children: [
+                mkCell(String(i + 1), { width: iWidths[0], bold: true, size: 22 }),
+                mkCell(item.org || '', { width: iWidths[1], size: 22, align: AlignmentType.RIGHT }),
+                mkCell(item.goal || '', { width: iWidths[2], size: 22, align: AlignmentType.RIGHT })
+              ]
+            })
+          );
+        }
+        body.push(
+          new Table({
+            visuallyRightToLeft: true,
+            width: { size: CONTENT_W, type: WidthType.DXA },
+            columnWidths: iWidths,
+            rows: iRows
+          })
+        );
+      }
+
+      // 6. Statistics & Charts (Final Only)
+      if (k === 'final' && !isTableHidden(k, 'charts')) {
+        const allCharts = chartData();
+        const visible = allCharts.map((c, i) => ({ c, i })).filter((x) => x.c && !isChartHidden(x.i));
+        if (visible.length) {
+          pushHeading(`${nextOrd()}: الاحصائيات والرسوم البيانية:`);
+          visible.forEach(({ c, i }) => {
+            const showTbl = isChartTableShown(i);
+            body.push(
+              mkLinesPara(`${i + 1}. ${CH_TITLES[i]} ${c.cnt || ''}`, {
+                size: 24,
+                bold: true,
+                color: '0E5E5A',
+                align: AlignmentType.RIGHT,
+                keepNext: true,
+                before: 140,
+                after: 60
+              })
+            );
+            if (showTbl) {
+              const colCount = c.labels.length + 2;
+              const cWeights = [22, ...c.labels.map(() => Math.max(10, Math.floor(66 / c.labels.length))), 12];
+              const cWidths = scaleWidths(cWeights);
+              const tRows: any[] = [
+                new TableRow({
+                  tableHeader: true,
+                  cantSplit: true,
+                  children: [
+                    mkCell('المحور / البيان', { width: cWidths[0], fill: 'DEEAF6', bold: true, size: 20 }),
+                    ...c.labels.map((lab: string, li: number) =>
+                      mkCell(String(lab), { width: cWidths[li + 1], fill: 'DEEAF6', bold: true, size: 20 })
+                    ),
+                    mkCell('المجموع', { width: cWidths[colCount - 1], fill: 'E2E8F0', bold: true, size: 20 })
+                  ]
+                })
+              ];
+              c.series.forEach((s: any) => {
+                const rowSum = s.values.reduce((acc: number, v: any) => acc + num(v), 0);
+                tRows.push(
+                  new TableRow({
+                    cantSplit: true,
+                    children: [
+                      mkCell(s.name || '', { width: cWidths[0], bold: true, size: 20, align: AlignmentType.RIGHT }),
+                      ...c.labels.map((_: any, li: number) =>
+                        mkCell(String(num(s.values[li]) || 0), { width: cWidths[li + 1], size: 20 })
+                      ),
+                      mkCell(String(rowSum), { width: cWidths[colCount - 1], fill: 'F0FDFA', bold: true, color: '0E5E5A', size: 20 })
+                    ]
+                  })
+                );
+              });
+              body.push(
+                new Table({
+                  visuallyRightToLeft: true,
+                  width: { size: CONTENT_W, type: WidthType.DXA },
+                  columnWidths: cWidths,
+                  rows: tRows
+                })
+              );
+              body.push(new Paragraph({ spacing: { before: 40, after: 40 }, children: [] }));
+            }
+            const pngDataUrl = chartPNG(c, false);
+            if (pngDataUrl) {
+              body.push(
+                new Paragraph({
+                  alignment: AlignmentType.CENTER,
+                  spacing: { before: 40, after: 120 },
+                  children: [
+                    new ImageRun({
+                      data: dataUrlBytes(pngDataUrl),
+                      transformation: { width: 640, height: 277 }
+                    })
+                  ]
+                })
+              );
+            }
+          });
         }
       }
-      const order = [3, 1, 2];
-      let anyJpg = false;
+
+      // 7. Evidence Photos / QRs
+      pushHeading(`${nextOrd()}: الشواهد (صور للطلبة في البرامج تكون موضحة لتنفيذ برنامج تدريبي):`);
       const readyUrls = await frameUrlsReady(k);
-      readyUrls.forEach((u, i) => {
-        if (!u) return;
-        const n = order[i];
-        anyJpg = true;
-        zip.file(`word/media/evid${n}.jpeg`, dataUrlBytes(u));
-        rels = rels.replace(
-          '</Relationships>',
-          `<Relationship Id="rIdEv${n}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/evid${n}.jpeg"/></Relationships>`
-        );
-        doc = doc.replace(
-          `<a:solidFill><a:srgbClr val="FFFFF${n}"/></a:solidFill>`,
-          `<a:blipFill><a:blip r:embed="rIdEv${n}"/><a:stretch><a:fillRect/></a:stretch></a:blipFill>`
-        );
-      });
-      doc = doc.replace(/<a:srgbClr val="FFFFF[123]"\/>/g, '<a:srgbClr val="FFFFFF"/>');
-      if (anyJpg && !/Extension="jpeg"/.test(ct))
-        ct = ct.replace(
-          '<Default Extension="png"',
-          '<Default Extension="jpeg" ContentType="image/jpeg"/><Default Extension="png"'
-        );
-      const cal = (d as any).cal || 'h';
-      const fromStr = (d as any).from
-        ? fmtReportDate((d as any).from, cal, false)
-        : cal === 'g'
-          ? '00/00/2026'
-          : '00/00/1448';
-      const toStr = (d as any).to
-        ? fmtReportDate((d as any).to, cal, false)
-        : cal === 'g'
-          ? '00/00/2026'
-          : '00/ 00/1448';
-      const vals: Record<string, any> = Object.assign(
-        {
-          month: has((d as any).month) ? (d as any).month : '..........',
-          center: has(P.center) ? P.center : k === 'final' ? '....................' : '..........',
-          semester: has((d as any).semester) ? (d as any).semester : '..........',
-          from: fromStr,
-          to: toStr,
-          tot_prog: (hideProgs || !t.n) ? '00' : String(t.n),
-          tot_ben: (hideProgs || !t.n) ? '00' : String(t.ben),
-          tot_gifted: (hideProgs || !t.n) ? '00' : String(t.gifted),
-          dir_m: P.dirM || '',
-          dir_f: P.dirF || ''
-        },
-        isTableHidden(k, 'ind') ? gradeVals('ind', nine().map(() => ''), '') : gradeVals('ind', d.ind, '000'),
-        isTableHidden(k, 'sat') ? gradeVals('sst', nine().map(() => ''), '') : gradeVals('sst', d.sst, '000'),
-        isTableHidden(k, 'sat') ? gradeVals('spr', nine().map(() => ''), '') : gradeVals('spr', d.spr, '00')
-      );
-      if (k === 'final') chartData().forEach((c, i) => (vals['cnt_' + (i + 1)] = c ? c.cnt : ''));
-      doc = doc.replace(/\{\{(\w+)\}\}/g, (_: string, t: string) => (vals[t] != null ? wtext(vals[t]) : ''));
-      if (cal === 'g') {
-        doc = doc
-          .replace(/\{\{from\}\}هـ/g, '{{from}}م')
-          .replace(/\{\{to\}\}هـ/g, '{{to}}م')
-          .replace(/1448هـــ/g, '2026م')
-          .replace(/1448هـ/g, '2026م');
+      const evWidths = scaleWidths([33, 34, 33]);
+      const evCells: any[] = [];
+      for (let i = 0; i < 3; i++) {
+        const u = readyUrls[i];
+        const info = u ? await imgToPngInfo(u) : null;
+        if (info) {
+          const maxFW = 250;
+          const maxFH = 175;
+          const r = Math.min(maxFW / info.width, maxFH / info.height);
+          evCells.push(
+            new TableCell({
+              width: { size: evWidths[i], type: WidthType.DXA },
+              verticalAlign: VerticalAlign.CENTER,
+              borders: {
+                top: { style: BorderStyle.SINGLE, size: 8, color: '4472C4' },
+                bottom: { style: BorderStyle.SINGLE, size: 8, color: '4472C4' },
+                left: { style: BorderStyle.SINGLE, size: 8, color: '4472C4' },
+                right: { style: BorderStyle.SINGLE, size: 8, color: '4472C4' }
+              },
+              margins: { top: 100, bottom: 100, left: 100, right: 100 },
+              children: [
+                new Paragraph({
+                  alignment: AlignmentType.CENTER,
+                  spacing: { before: 0, after: 0 },
+                  children: [
+                    new ImageRun({
+                      data: info.bytes,
+                      transformation: { width: Math.round(info.width * r), height: Math.round(info.height * r) }
+                    })
+                  ]
+                })
+              ]
+            })
+          );
+        } else {
+          evCells.push(
+            mkCell(`إطار الشاهد ${i + 1}`, {
+              width: evWidths[i],
+              color: '94A3B8',
+              size: 22,
+              padY: 420,
+              borders: {
+                top: { style: BorderStyle.SINGLE, size: 8, color: '4472C4' },
+                bottom: { style: BorderStyle.SINGLE, size: 8, color: '4472C4' },
+                left: { style: BorderStyle.SINGLE, size: 8, color: '4472C4' },
+                right: { style: BorderStyle.SINGLE, size: 8, color: '4472C4' }
+              }
+            })
+          );
+        }
       }
-      const hv = {
-        h_no: d.h_no,
-        h_date: d.h_date ? fmtReportDate(d.h_date, (d as any).h_cal || 'h') : '',
-        h_att: d.h_att
-      };
-      hdr = hdr.replace(/\{\{(\w+)\}\}/g, (_: string, t: string) => wtext((hv as any)[t] || ''));
-      zip.file('word/document.xml', doc);
-      zip.file('word/header1.xml', hdr);
-      zip.file('word/_rels/document.xml.rels', rels);
-      zip.file('[Content_Types].xml', ct);
-      const blob = await zip.generateAsync({
-        type: 'blob',
-        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-        compression: 'DEFLATE'
+      body.push(
+        new Table({
+          visuallyRightToLeft: true,
+          width: { size: CONTENT_W, type: WidthType.DXA },
+          columnWidths: evWidths,
+          rows: [new TableRow({ cantSplit: true, children: evCells })]
+        })
+      );
+
+      // 8. Official Signatures
+      body.push(new Paragraph({ spacing: { before: 160, after: 40 }, children: [] }));
+      const sigWidths = scaleWidths([50, 50]);
+      body.push(
+        new Table({
+          visuallyRightToLeft: true,
+          width: { size: CONTENT_W, type: WidthType.DXA },
+          columnWidths: sigWidths,
+          borders: {
+            top: noBorder,
+            bottom: noBorder,
+            left: noBorder,
+            right: noBorder,
+            insideHorizontal: noBorder,
+            insideVertical: noBorder
+          },
+          rows: [
+            new TableRow({
+              cantSplit: true,
+              children: [
+                mkCell('مدير مركز الموهوبين' + (has(P.dirM) ? '\n' + P.dirM : ''), {
+                  width: sigWidths[0],
+                  bold: true,
+                  size: 24,
+                  borders: noBorders
+                }),
+                mkCell('مديرة مركز الموهوبات' + (has(P.dirF) ? '\n' + P.dirF : ''), {
+                  width: sigWidths[1],
+                  bold: true,
+                  size: 24,
+                  borders: noBorders
+                })
+              ]
+            })
+          ]
+        })
+      );
+
+      const doc = new Document({
+        sections: [
+          {
+            properties: {
+              page: {
+                size: {
+                  width: 11906,
+                  height: 16838,
+                  orientation: PageOrientation.LANDSCAPE
+                },
+                margin: { top: 1550, bottom: 720, left: 720, right: 720, header: 360, footer: 360 }
+              }
+            },
+            headers: { default: docHeader },
+            footers: { default: docFooter },
+            children: body
+          }
+        ]
       });
+
+      const blob = await Packer.toBlob(doc);
       busy(false);
       const name =
         k === 'monthly'
           ? `التقرير الشهري ${(d as any).month || ''} - ${P.center || ''}`
           : `التقرير الختامي - ${P.center || ''}`;
       await saveFile(fname(name) + '.docx', blob);
+      toast('تم تحميل ملف Word بنجاح ✅');
     }
 
     /* ---------------- export Excel ---------------- */
