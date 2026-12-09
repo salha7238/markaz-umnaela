@@ -124,6 +124,8 @@ async function saveUserMetadata(user: User): Promise<void> {
   }
 }
 
+const CLIENT_SESSION_ID = `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+
 /**
  * Save single app document (report, photo, profile) to Firestore under the user
  */
@@ -135,7 +137,8 @@ export async function saveDocToCloud(userId: string, docId: string, payload: any
     userId,
     kind: docId.startsWith('rec_') ? 'record' : docId.startsWith('ph_') ? 'photo' : 'profile',
     data: payload,
-    updatedAt: Date.now()
+    updatedAt: Date.now(),
+    clientId: CLIENT_SESSION_ID
   });
 }
 
@@ -187,7 +190,7 @@ export async function uploadLocalDocsToCloud(
 }
 
 /**
- * Subscribe to real-time changes in user docs
+ * Subscribe to real-time changes in user docs (strictly ignoring local writes & same-tab echoes)
  */
 export function subscribeToUserDocs(
   userId: string,
@@ -195,13 +198,23 @@ export function subscribeToUserDocs(
 ) {
   if (!userId) return () => {};
   const colRef = collection(db, 'users', userId, 'docs');
+  let isInitialSnapshot = true;
   return onSnapshot(colRef, (snapshot) => {
+    if (isInitialSnapshot) {
+      isInitialSnapshot = false;
+      return;
+    }
+    if (snapshot.metadata.hasPendingWrites) {
+      return;
+    }
     snapshot.docChanges().forEach((change) => {
+      if (change.doc.metadata.hasPendingWrites) return;
       const docData = change.doc.data();
       const docId = docData?.id || change.doc.id;
       if (change.type === 'removed') {
         onRemoteChange(docId, null);
       } else {
+        if (docData?.clientId === CLIENT_SESSION_ID) return;
         onRemoteChange(docId, docData.data);
       }
     });

@@ -684,7 +684,7 @@ export default function App() {
       });
     }
 
-    function schedule(id: string, ms = 900) {
+    function schedule(id: string, ms = 1400) {
       if (KINDS.includes(id as Kind)) {
         histTouch(id);
         setTimeout(refreshUndoBtns, 0);
@@ -4115,12 +4115,28 @@ export default function App() {
     };
 
     function handleRemoteDocChange(docId: string, data: any) {
+      // Never overwrite a document that currently has unsaved/in-flight local edits
+      if (timers[docId] || pending[docId] || writing[docId]) return;
+
+      const panelEl = $('#panel');
+      const activeEl = document.activeElement as HTMLElement | null;
+      const isEditingPanel = Boolean(
+        activeEl && panelEl && panelEl.contains(activeEl) && /^(INPUT|TEXTAREA|SELECT)$/.test(activeEl.tagName)
+      );
+
+      const safeRenderForm = () => {
+        if (isEditingPanel) return;
+        const st = panelEl ? panelEl.scrollTop : 0;
+        renderForm();
+        if (panelEl) panelEl.scrollTop = st;
+      };
+
       if (!data) {
         Local.del(docId).catch(() => {});
         const m = /^rec_(\w+?)_([a-z0-9]+)$/.exec(docId);
         if (m && S.recs[m[1]]) {
           delete S.recs[m[1]][m[2]];
-          renderForm();
+          safeRenderForm();
           renderPreview();
         }
         return;
@@ -4137,12 +4153,16 @@ export default function App() {
         const rid = m[2];
         const d = Object.assign(DEFS[k as Kind](), data.data);
         d._id = rid;
+        if (S.cur[k] === rid && isEditingPanel) {
+          // User is actively typing in this record; do not clobber their input or kick them out
+          return;
+        }
         S.recs[k][rid] = d;
         if (S.cur[k] === rid) {
           S[k] = d;
           renderPreview();
         }
-        renderForm();
+        safeRenderForm();
       }
       const p = /^ph_([a-z0-9]+)_(\d)$/.exec(docId);
       if (p && data && data.url) {
@@ -5580,7 +5600,8 @@ export default function App() {
         WidthType,
         ShadingType,
         BorderStyle,
-        VerticalAlign
+        VerticalAlign,
+        TableLayoutType
       } = D;
 
       const d = S[k];
@@ -5590,12 +5611,18 @@ export default function App() {
       const suf = cal === 'g' ? 'م' : 'هـ';
       const vPlain = (val: any, fb: string) => (has(val) ? String(val).trim() : fb);
 
-      const CONTENT_W = 15398; // A4 Landscape 16838 - 720*2 margins (in DXA)
+      // In Word OOXML, <w:bidi/> flips w:jc="right" to LEFT! AlignmentType.START ("start") always aligns to the RIGHT in RTL.
+      const RTL_START = AlignmentType.START || undefined;
+      const FIXED_LAYOUT = TableLayoutType ? TableLayoutType.FIXED : undefined;
+
+      const CONTENT_W = 15198; // A4 Landscape 16838 - 820*2 margins (in DXA)
       const FONT = 'Sakkal Majalla';
-      const thinBorder = { style: BorderStyle.SINGLE, size: 4, color: '8FAADC' };
+      const thinBorder = { style: BorderStyle.SINGLE, size: 4, color: '000000' };
       const cellBorders = { top: thinBorder, bottom: thinBorder, left: thinBorder, right: thinBorder };
       const noBorder = { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' };
       const noBorders = { top: noBorder, bottom: noBorder, left: noBorder, right: noBorder };
+      const frameBorder = { style: BorderStyle.SINGLE, size: 10, color: '4472C4' };
+      const frameBorders = { top: frameBorder, bottom: frameBorder, left: frameBorder, right: frameBorder };
 
       const mkRun = (text: string, opts: any = {}) =>
         new TextRun({
@@ -5615,34 +5642,52 @@ export default function App() {
           if (idx > 0) children.push(new TextRun({ break: 1 }));
           children.push(mkRun(line, opts));
         });
-        return new Paragraph({
+        const pOpts: any = {
           bidirectional: true,
-          alignment: opts.align || AlignmentType.CENTER,
           keepNext: !!opts.keepNext,
-          spacing: { before: opts.before ?? 20, after: opts.after ?? 20, line: opts.line ?? 240 },
+          keepLines: !!opts.keepLines,
+          spacing: { before: opts.before ?? 15, after: opts.after ?? 15, line: opts.line ?? 240 },
           children
-        });
+        };
+        const alignVal = opts.align !== undefined ? opts.align : AlignmentType.CENTER;
+        if (alignVal) pOpts.alignment = alignVal;
+        if (opts.indentStart) pOpts.indent = { start: opts.indentStart };
+        return new Paragraph(pOpts);
       };
 
       const mkCell = (text: string, opts: any = {}) =>
         new TableCell({
           columnSpan: opts.colSpan || 1,
           width: opts.width ? { size: opts.width, type: WidthType.DXA } : undefined,
-          verticalAlign: VerticalAlign.CENTER,
+          verticalAlign: opts.vAlign || VerticalAlign.CENTER,
           shading: opts.fill ? { fill: opts.fill, type: ShadingType.CLEAR, color: 'auto' } : undefined,
           borders: opts.borders || cellBorders,
-          margins: { top: opts.padY ?? 55, bottom: opts.padY ?? 55, left: 75, right: 75 },
+          margins: { top: opts.padY ?? 45, bottom: opts.padY ?? 45, left: opts.padX ?? 65, right: opts.padX ?? 65 },
           children: opts.children || [
             mkLinesPara(text, {
               size: opts.size || 22,
               bold: opts.bold,
               color: opts.color || '000000',
-              align: opts.align || AlignmentType.CENTER,
+              align: opts.align !== undefined ? opts.align : AlignmentType.CENTER,
+              keepNext: !!opts.keepNext,
               before: 0,
-              after: 0
+              after: 0,
+              line: opts.line ?? 230
             })
           ]
         });
+
+      const mkTable = (widths: number[], rows: any[], extraBorders?: any) => {
+        const tOpts: any = {
+          visuallyRightToLeft: true,
+          width: { size: CONTENT_W, type: WidthType.DXA },
+          columnWidths: widths,
+          rows
+        };
+        if (FIXED_LAYOUT) tOpts.layout = FIXED_LAYOUT;
+        if (extraBorders) tOpts.borders = extraBorders;
+        return new Table(tOpts);
+      };
 
       const scaleWidths = (weights: number[], total = CONTENT_W) => {
         const sumW = weights.reduce((a, b) => a + b, 0);
@@ -5652,50 +5697,40 @@ export default function App() {
         return widths;
       };
 
-      // Official Ministry Header repeated on every page
+      // Official Ministry Header repeated on every page (matching preview proportions & alignment)
       const logoInfo = await imgToPngInfo(P.logo || MOE_LOGO);
       let logoRun: any = mkRun('وزارة التعليم', { bold: true, color: '05ABA3', size: 24 });
       if (logoInfo) {
-        const lh = 66;
-        const lw = Math.min(180, Math.max(40, Math.round((logoInfo.width / logoInfo.height) * lh)));
+        const lh = 68;
+        const lw = Math.min(185, Math.max(42, Math.round((logoInfo.width / logoInfo.height) * lh)));
         logoRun = new ImageRun({ data: logoInfo.bytes, transformation: { width: lw, height: lh } });
       }
       const hDateStr = d.h_date ? fmtReportDate(d.h_date, hCal) : '';
-      const hdrWidths = scaleWidths([36, 28, 36]);
+      const hdrWidths = scaleWidths([27, 46, 27]);
       const docHeader = new Header({
         children: [
-          new Table({
-            visuallyRightToLeft: true,
-            width: { size: CONTENT_W, type: WidthType.DXA },
-            columnWidths: hdrWidths,
-            borders: {
-              top: noBorder,
-              bottom: { style: BorderStyle.SINGLE, size: 6, color: '05ABA3' },
-              left: noBorder,
-              right: noBorder,
-              insideHorizontal: noBorder,
-              insideVertical: noBorder
-            },
-            rows: [
+          mkTable(
+            hdrWidths,
+            [
               new TableRow({
                 children: [
                   new TableCell({
                     width: { size: hdrWidths[0], type: WidthType.DXA },
-                    verticalAlign: VerticalAlign.CENTER,
+                    verticalAlign: VerticalAlign.TOP,
                     borders: noBorders,
-                    margins: { top: 0, bottom: 60, left: 40, right: 40 },
+                    margins: { top: 0, bottom: 40, left: 20, right: 20 },
                     children: [
                       mkLinesPara(
                         'المملكة العربية السعودية\nوزارة التعليم\nالإدارة العامة للتعليم بمنطقة الرياض\nالمساعد للشؤون التعليمية\nإدارة تنمية القدرات/ قسم الموهوبين',
-                        { size: 20, bold: true, color: '05ABA3', align: AlignmentType.CENTER, before: 0, after: 0, line: 220 }
+                        { size: 21, bold: true, color: '05ABA3', align: AlignmentType.CENTER, before: 0, after: 0, line: 220 }
                       )
                     ]
                   }),
                   new TableCell({
                     width: { size: hdrWidths[1], type: WidthType.DXA },
-                    verticalAlign: VerticalAlign.CENTER,
+                    verticalAlign: VerticalAlign.TOP,
                     borders: noBorders,
-                    margins: { top: 0, bottom: 60, left: 40, right: 40 },
+                    margins: { top: 20, bottom: 40, left: 20, right: 20 },
                     children: [
                       new Paragraph({
                         alignment: AlignmentType.CENTER,
@@ -5706,20 +5741,28 @@ export default function App() {
                   }),
                   new TableCell({
                     width: { size: hdrWidths[2], type: WidthType.DXA },
-                    verticalAlign: VerticalAlign.CENTER,
+                    verticalAlign: VerticalAlign.TOP,
                     borders: noBorders,
-                    margins: { top: 0, bottom: 60, left: 40, right: 40 },
+                    margins: { top: 10, bottom: 40, left: 20, right: 20 },
                     children: [
                       mkLinesPara(
                         `الرقــــــــــــم: ${d.h_no || ''}\nالتاريــــــــخ: ${hDateStr || d.h_date || ''}\nالمشفوعات: ${d.h_att || ''}`,
-                        { size: 22, bold: true, color: '05ABA3', align: AlignmentType.RIGHT, before: 0, after: 0, line: 250 }
+                        { size: 23, bold: true, color: '05ABA3', align: RTL_START, before: 0, after: 0, line: 260 }
                       )
                     ]
                   })
                 ]
               })
-            ]
-          })
+            ],
+            {
+              top: noBorder,
+              bottom: noBorder,
+              left: noBorder,
+              right: noBorder,
+              insideHorizontal: noBorder,
+              insideVertical: noBorder
+            }
+          )
         ]
       });
 
@@ -5729,16 +5772,20 @@ export default function App() {
         mkRun('صفحة ', { size: 18, color: '475569' })
       ];
       if (PageNumber && PageNumber.CURRENT) {
-        footerChildren.push(new TextRun({ children: [PageNumber.CURRENT], font: FONT, size: 18, bold: true, color: '475569' }));
+        footerChildren.push(
+          new TextRun({ children: [PageNumber.CURRENT], rightToLeft: true, font: FONT, size: 18, bold: true, color: '475569' })
+        );
         footerChildren.push(mkRun(' من ', { size: 18, color: '475569' }));
-        footerChildren.push(new TextRun({ children: [PageNumber.TOTAL_PAGES], font: FONT, size: 18, bold: true, color: '475569' }));
+        footerChildren.push(
+          new TextRun({ children: [PageNumber.TOTAL_PAGES], rightToLeft: true, font: FONT, size: 18, bold: true, color: '475569' })
+        );
       }
       const docFooter = new Footer({
         children: [
           new Paragraph({
             bidirectional: true,
             alignment: AlignmentType.CENTER,
-            spacing: { before: 40, after: 0 },
+            spacing: { before: 30, after: 0 },
             border: { top: { style: BorderStyle.SINGLE, size: 4, color: 'CBD5E1' } },
             children: footerChildren
           })
@@ -5756,13 +5803,13 @@ export default function App() {
         body.push(
           mkLinesPara(
             `تقرير شهر (${vPlain(dMonth.month, '..........')}) لمركز الموهوبين والموهوبات (بـــــ ${vPlain(P.center, '..........')}) لعام ${yr}`,
-            { size: 32, bold: true, underline: true, color: '4472C4', align: AlignmentType.CENTER, before: 60, after: 60 }
+            { size: 32, bold: true, underline: true, color: '4472C4', align: AlignmentType.CENTER, keepNext: true, before: 20, after: 40 }
           )
         );
         body.push(
           mkLinesPara(
             `الفصل الدراسي ${vPlain(dMonth.semester, '..........')}    الفترة من ${fromStr}${suf} إلى ${toStr}${suf}`,
-            { size: 28, bold: true, color: '4472C4', align: AlignmentType.CENTER, before: 0, after: 140 }
+            { size: 28, bold: true, color: '4472C4', align: AlignmentType.CENTER, keepNext: true, before: 0, after: 80 }
           )
         );
       } else {
@@ -5770,7 +5817,7 @@ export default function App() {
         body.push(
           mkLinesPara(
             `التقرير الختامي لمركز الموهوبين بــــــــــ ${vPlain(P.center, '....................')} للعام الدراسي ${fYr}`,
-            { size: 32, bold: true, underline: true, color: '4472C4', align: AlignmentType.CENTER, before: 60, after: 140 }
+            { size: 32, bold: true, underline: true, color: '4472C4', align: AlignmentType.CENTER, keepNext: true, before: 20, after: 90 }
           )
         );
       }
@@ -5779,52 +5826,81 @@ export default function App() {
       let ordIdx = 0;
       const nextOrd = () => ords[ordIdx++] || `${ordIdx} -`;
 
-      const pushHeading = (txt: string) => {
+      const pushHeading = (txt: string, beforeSpace = 140) => {
         body.push(
           mkLinesPara(txt, {
             size: 28,
             bold: true,
             color: '0070C0',
-            align: AlignmentType.RIGHT,
+            align: RTL_START,
             keepNext: true,
-            before: 180,
-            after: 60
+            keepLines: true,
+            before: beforeSpace,
+            after: 50
           })
         );
       };
 
       const pushBullet = (txt: string) => {
         body.push(
-          mkLinesPara('• ' + txt, {
+          mkLinesPara('- ' + txt, {
             size: 24,
             bold: false,
-            color: '1F2D2D',
-            align: AlignmentType.RIGHT,
+            color: '212121',
+            align: RTL_START,
+            indentStart: 220,
             keepNext: true,
-            before: 20,
-            after: 60
+            keepLines: true,
+            before: 10,
+            after: 50
           })
         );
       };
 
       // Helper for 10-column Grade Tables (Indicator, Student Satisfaction, Parent Satisfaction)
-      const buildGradeDocxTable = (arr: string[], label: string, ph = '000', caption = '') => {
+      // Uses keepNext on rows 0..N-2 so Word NEVER splits a small grade table across a page break!
+      const buildGradeDocxTable = (
+        arr: string[],
+        label: string,
+        ph = '000',
+        satKind?: 'student' | 'parent'
+      ) => {
         const ss = stageSums(arr);
         const z = (x: any) => (ss.any ? String(x) : ph);
         const gWidths = scaleWidths(GCOLS);
         const rows: any[] = [];
-        if (caption) {
+        if (satKind) {
+          const capTitle = satKind === 'student' ? 'قياس رضا المستفيد (الطالب/ الطالبة)' : 'قياس رضا (ولي الأمر)';
+          const capDesc =
+            satKind === 'student'
+              ? 'يرسل للطلبة المصنفين موهوبين وحضروا البرامج الإثرائية و'
+              : 'يرسل لأولياء أمور الطلبة و';
           rows.push(
             new TableRow({
               cantSplit: true,
               children: [
-                mkCell(caption, {
+                mkCell('', {
                   colSpan: 10,
                   width: CONTENT_W,
                   fill: 'DEEAF6',
-                  bold: true,
-                  size: 22,
-                  align: AlignmentType.CENTER
+                  padY: 50,
+                  children: [
+                    new Paragraph({
+                      bidirectional: true,
+                      alignment: AlignmentType.CENTER,
+                      keepNext: true,
+                      spacing: { before: 0, after: 0, line: 240 },
+                      children: [
+                        mkRun(capTitle, { size: 23, bold: true }),
+                        new TextRun({ break: 1 }),
+                        mkRun('الرابط: ', { size: 22 }),
+                        mkRun('سيتم الإرسال لاحقًا', { size: 22, bold: true, color: 'EE0000' }),
+                        new TextRun({ break: 1 }),
+                        mkRun(capDesc, { size: 22 }),
+                        mkRun('تصل الردود مباشرة لقسم الموهوبين', { size: 22, bold: true })
+                      ]
+                    })
+                  ]
                 })
               ]
             })
@@ -5832,17 +5908,17 @@ export default function App() {
         }
         rows.push(
           new TableRow({
-            tableHeader: !caption,
             cantSplit: true,
             children: [
-              mkCell('المرحلة', { width: gWidths[0], fill: 'DEEAF6', bold: true, size: 22 }),
+              mkCell('المرحلة', { width: gWidths[0], fill: 'DEEAF6', bold: true, size: 22, keepNext: true }),
               ...STAGES.map((stName, si) =>
                 mkCell(stName, {
                   colSpan: 3,
                   width: gWidths[1 + si * 3] + gWidths[2 + si * 3] + gWidths[3 + si * 3],
                   fill: 'DEEAF6',
                   bold: true,
-                  size: 22
+                  size: 22,
+                  keepNext: true
                 })
               )
             ]
@@ -5853,8 +5929,10 @@ export default function App() {
           new TableRow({
             cantSplit: true,
             children: [
-              mkCell('الصف', { width: gWidths[0], fill: 'DEEAF6', bold: true, size: 22 }),
-              ...gradeLabels.map((gl, gi) => mkCell(gl, { width: gWidths[gi + 1], fill: 'DEEAF6', bold: true, size: 21 }))
+              mkCell('الصف', { width: gWidths[0], fill: 'DEEAF6', bold: true, size: 22, keepNext: true }),
+              ...gradeLabels.map((gl, gi) =>
+                mkCell(gl, { width: gWidths[gi + 1], fill: 'DEEAF6', bold: true, size: 21, keepNext: true })
+              )
             ]
           })
         );
@@ -5862,8 +5940,10 @@ export default function App() {
           new TableRow({
             cantSplit: true,
             children: [
-              mkCell(label, { width: gWidths[0], fill: 'DEEAF6', bold: true, size: 21 }),
-              ...arr.map((val, gi) => mkCell(has(val) ? String(val) : '00', { width: gWidths[gi + 1], size: 22 }))
+              mkCell(label, { width: gWidths[0], fill: 'DEEAF6', bold: true, size: 21, keepNext: true }),
+              ...arr.map((val, gi) =>
+                mkCell(has(val) ? String(val) : '00', { width: gWidths[gi + 1], size: 22, keepNext: true })
+              )
             ]
           })
         );
@@ -5871,13 +5951,14 @@ export default function App() {
           new TableRow({
             cantSplit: true,
             children: [
-              mkCell('المجموع الكلي لكل مرحلة', { width: gWidths[0], fill: 'DEEAF6', bold: true, size: 21 }),
+              mkCell('المجموع الكلي لكل مرحلة', { width: gWidths[0], fill: 'DEEAF6', bold: true, size: 21, keepNext: true }),
               ...ss.s.map((val, si) =>
                 mkCell(z(val), {
                   colSpan: 3,
                   width: gWidths[1 + si * 3] + gWidths[2 + si * 3] + gWidths[3 + si * 3],
                   bold: true,
-                  size: 22
+                  size: 22,
+                  keepNext: true
                 })
               )
             ]
@@ -5892,23 +5973,17 @@ export default function App() {
                 colSpan: 9,
                 width: CONTENT_W - gWidths[0],
                 bold: true,
-                size: 23,
-                fill: 'F8FAFC'
+                size: 23
               })
             ]
           })
         );
-        return new Table({
-          visuallyRightToLeft: true,
-          width: { size: CONTENT_W, type: WidthType.DXA },
-          columnWidths: gWidths,
-          rows
-        });
+        return mkTable(gWidths, rows);
       };
 
       // 1. Programs Table
       if (!isTableHidden(k, 'progs')) {
-        pushHeading(`${nextOrd()}: البرامج الإثرائية المنفذة:`);
+        pushHeading(`${nextOrd()}: البرامج الإثرائية المنفذة:`, 40);
         const progs = d.programs || [];
         const t = totals(progs);
         const nRows = Math.max(14, progs.length);
@@ -5918,12 +5993,12 @@ export default function App() {
           'اسم البرنامج',
           'المجال',
           'عن بعد / حضوري',
-          'صباحي / مسائي',
+          'صباحي /\nمسائي',
           'المرحلة',
-          'الفئة المستهدفة بنين / بنات',
+          'الفئة المستهدفة\nبنين / بنات',
           'عدد المستفيدين',
-          'عدد المستفيدين من المصنفين (استثنائي، موهوب)',
-          'تاريخ التنفيذ من - إلى',
+          'عدد المستفيدين من المصنفين\n(استثنائي، موهوب)',
+          'تاريخ التنفيذ\nمن - إلى',
           'مدة التنفيذ'
         ];
         const pRows: any[] = [
@@ -5931,7 +6006,15 @@ export default function App() {
             tableHeader: true,
             cantSplit: true,
             children: pHeaders.map((hTxt, ci) =>
-              mkCell(hTxt, { width: pWidths[ci], fill: ci < 6 ? 'DAE9F7' : 'DEEAF6', bold: true, size: 20 })
+              mkCell(hTxt, {
+                width: pWidths[ci],
+                fill: ci < 6 ? 'DAE9F7' : 'DEEAF6',
+                bold: true,
+                size: 20,
+                padY: 36,
+                padX: 40,
+                keepNext: true
+              })
             )
           })
         ];
@@ -5950,6 +6033,7 @@ export default function App() {
             p.date || '',
             p.dur || ''
           ];
+          const isBeforeTot = i === nRows - 1;
           pRows.push(
             new TableRow({
               cantSplit: true,
@@ -5958,7 +6042,10 @@ export default function App() {
                   width: pWidths[ci],
                   bold: ci === 0,
                   size: 20,
-                  align: ci === 1 ? AlignmentType.RIGHT : AlignmentType.CENTER
+                  padY: 32,
+                  padX: 45,
+                  keepNext: isBeforeTot,
+                  align: ci === 1 ? RTL_START : AlignmentType.CENTER
                 })
               )
             })
@@ -5971,39 +6058,32 @@ export default function App() {
               mkCell(`مجموع عدد البرامج المنفذة: (${t.n ? t.n : '00'})`, {
                 colSpan: 2,
                 width: pWidths[0] + pWidths[1],
-                fill: 'F1F5F9',
                 bold: true,
                 size: 21,
-                align: AlignmentType.RIGHT
+                padY: 40,
+                align: RTL_START
               }),
               mkCell(
                 `مجموع عدد الطلبة الحاصلين على رعاية في البرامج: (${t.n ? t.ben : '00'})\nمجموع عدد الطلبة المصنفين (استثنائي، موهوب) والحاصلين على رعاية في البرامج: (${t.n ? t.gifted : '00'})`,
                 {
                   colSpan: 9,
                   width: CONTENT_W - pWidths[0] - pWidths[1],
-                  fill: 'F1F5F9',
                   bold: true,
                   size: 21,
-                  align: AlignmentType.RIGHT
+                  padY: 40,
+                  align: RTL_START
                 }
               )
             ]
           })
         );
-        body.push(
-          new Table({
-            visuallyRightToLeft: true,
-            width: { size: CONTENT_W, type: WidthType.DXA },
-            columnWidths: pWidths,
-            rows: pRows
-          })
-        );
+        body.push(mkTable(pWidths, pRows));
       }
 
       // 2. Indicator Table
       if (!isTableHidden(k, 'ind')) {
         pushHeading(`${nextOrd()}: عدد الطلبة الذين تم احتسابهم في قيمة المؤشر وأكملوا 20 ساعة حضوري أو 40 ساعة عن بعد`);
-        pushBullet('خاص بعدد المستهدفين من الطلبة المصنفين "إستثنائي، موهوب" من مقياس القدرات العقلية المتعدد "مقياس موهبة".');
+        pushBullet('خاص بعدد المستهدفين من الطلبة المصنفين "استثنائي، موهوب" من مقياس القدرات العقلية المتعدد "مقياس موهبة".');
         body.push(buildGradeDocxTable(d.ind, 'عدد المصنفين موهوبين', '000'));
       }
 
@@ -6018,7 +6098,9 @@ export default function App() {
           new TableRow({
             tableHeader: true,
             cantSplit: true,
-            children: sHeaders.map((hTxt, ci) => mkCell(hTxt, { width: sWidths[ci], fill: 'DEEAF6', bold: true, size: 21 }))
+            children: sHeaders.map((hTxt, ci) =>
+              mkCell(hTxt, { width: sWidths[ci], fill: 'DEEAF6', bold: true, size: 21, padY: 38, keepNext: true })
+            )
           })
         ];
         for (let i = 0; i < R; i++) {
@@ -6033,44 +6115,24 @@ export default function App() {
                   width: sWidths[ci],
                   bold: ci === 0 || ci === 4,
                   size: 20,
-                  align: ci === 1 || ci === 5 ? AlignmentType.RIGHT : AlignmentType.CENTER
+                  padY: 34,
+                  align: ci === 1 || ci === 5 ? RTL_START : AlignmentType.CENTER
                 })
               )
             })
           );
         }
-        body.push(
-          new Table({
-            visuallyRightToLeft: true,
-            width: { size: CONTENT_W, type: WidthType.DXA },
-            columnWidths: sWidths,
-            rows: sRows
-          })
-        );
+        body.push(mkTable(sWidths, sRows));
       }
 
       // 4. Satisfaction Tables
       if (!isTableHidden(k, 'sat')) {
         pushHeading(`${nextOrd()}: قياس رضاء المستفيد (الطالب/ الطالبة، ولي الأمر).`);
         pushBullet('يتم قياس رضا المستفيد بعد كل برنامج إثرائي ينفذ (حضوري، عن بعد).');
-        body.push(
-          buildGradeDocxTable(
-            d.sst,
-            'عدد المستفيدين والمصنفين من "مقياس موهبة"',
-            '000',
-            'قياس رضا المستفيد (الطالب/ الطالبة) — يرسل للطلبة المصنفين موهوبين وحضروا البرامج الإثرائية وتصل الردود مباشرة لقسم الموهوبين'
-          )
-        );
-        body.push(new Paragraph({ spacing: { before: 100, after: 40 }, children: [] }));
+        body.push(buildGradeDocxTable(d.sst, 'عدد المستفيدين والمصنفين من "مقياس موهبة"', '000', 'student'));
+        body.push(new Paragraph({ spacing: { before: 80, after: 20 }, children: [] }));
         pushBullet('يتم قياس رضا المستفيد بعد كل برنامج إثرائي ينفذ (حضوري، عن بعد)');
-        body.push(
-          buildGradeDocxTable(
-            d.spr,
-            'عدد أولياء أمور الطلبة المصنفين',
-            '00',
-            'قياس رضا (ولي الأمر) — يرسل لأولياء أمور الطلبة وتصل الردود مباشرة لقسم الموهوبين'
-          )
-        );
+        body.push(buildGradeDocxTable(d.spr, 'عدد أولياء أمور الطلبة المصنفين', '00', 'parent'));
       }
 
       // 5. Initiatives & Partners Table
@@ -6078,15 +6140,15 @@ export default function App() {
         pushHeading(`${nextOrd()}: المبادرات والجهات المتعاونة:`);
         const list = d.inits || [];
         const nInit = Math.max(5, list.length);
-        const iWidths = scaleWidths([450, 3600, 11348]);
+        const iWidths = scaleWidths([286, 3408, 11053]);
         const iRows: any[] = [
           new TableRow({
             tableHeader: true,
             cantSplit: true,
             children: [
-              mkCell('م', { width: iWidths[0], fill: 'DEEAF6', bold: true, size: 22 }),
-              mkCell('الجهة', { width: iWidths[1], fill: 'DEEAF6', bold: true, size: 22 }),
-              mkCell('الهدف من الشراكة أو المبادرة', { width: iWidths[2], fill: 'DEEAF6', bold: true, size: 22 })
+              mkCell('م', { width: iWidths[0], fill: 'DEEAF6', bold: true, size: 22, keepNext: true }),
+              mkCell('الجهة', { width: iWidths[1], fill: 'DEEAF6', bold: true, size: 22, keepNext: true }),
+              mkCell('الهدف من الشراكة أو المبادرة', { width: iWidths[2], fill: 'DEEAF6', bold: true, size: 22, keepNext: true })
             ]
           })
         ];
@@ -6096,21 +6158,14 @@ export default function App() {
             new TableRow({
               cantSplit: true,
               children: [
-                mkCell(String(i + 1), { width: iWidths[0], bold: true, size: 22 }),
-                mkCell(item.org || '', { width: iWidths[1], size: 22, align: AlignmentType.RIGHT }),
-                mkCell(item.goal || '', { width: iWidths[2], size: 22, align: AlignmentType.RIGHT })
+                mkCell(String(i + 1), { width: iWidths[0], bold: true, size: 22, keepNext: nInit <= 6 && i < nInit - 1 }),
+                mkCell(item.org || '', { width: iWidths[1], size: 22, align: RTL_START, keepNext: nInit <= 6 && i < nInit - 1 }),
+                mkCell(item.goal || '', { width: iWidths[2], size: 22, align: RTL_START, keepNext: nInit <= 6 && i < nInit - 1 })
               ]
             })
           );
         }
-        body.push(
-          new Table({
-            visuallyRightToLeft: true,
-            width: { size: CONTENT_W, type: WidthType.DXA },
-            columnWidths: iWidths,
-            rows: iRows
-          })
-        );
+        body.push(mkTable(iWidths, iRows));
       }
 
       // 6. Statistics & Charts (Final Only)
@@ -6125,11 +6180,11 @@ export default function App() {
               mkLinesPara(`${i + 1}. ${CH_TITLES[i]} ${c.cnt || ''}`, {
                 size: 24,
                 bold: true,
-                color: '0E5E5A',
-                align: AlignmentType.RIGHT,
+                color: '0070C0',
+                align: RTL_START,
                 keepNext: true,
-                before: 140,
-                after: 60
+                before: 120,
+                after: 50
               })
             );
             if (showTbl) {
@@ -6141,49 +6196,49 @@ export default function App() {
                   tableHeader: true,
                   cantSplit: true,
                   children: [
-                    mkCell('المحور / البيان', { width: cWidths[0], fill: 'DEEAF6', bold: true, size: 20 }),
+                    mkCell('المحور / البيان', { width: cWidths[0], fill: 'DEEAF6', bold: true, size: 20, keepNext: true }),
                     ...c.labels.map((lab: string, li: number) =>
-                      mkCell(String(lab), { width: cWidths[li + 1], fill: 'DEEAF6', bold: true, size: 20 })
+                      mkCell(String(lab), { width: cWidths[li + 1], fill: 'DEEAF6', bold: true, size: 20, keepNext: true })
                     ),
-                    mkCell('المجموع', { width: cWidths[colCount - 1], fill: 'E2E8F0', bold: true, size: 20 })
+                    mkCell('المجموع', { width: cWidths[colCount - 1], fill: 'E2E8F0', bold: true, size: 20, keepNext: true })
                   ]
                 })
               ];
-              c.series.forEach((s: any) => {
+              c.series.forEach((s: any, si: number) => {
                 const rowSum = s.values.reduce((acc: number, v: any) => acc + num(v), 0);
                 tRows.push(
                   new TableRow({
                     cantSplit: true,
                     children: [
-                      mkCell(s.name || '', { width: cWidths[0], bold: true, size: 20, align: AlignmentType.RIGHT }),
+                      mkCell(s.name || '', { width: cWidths[0], bold: true, size: 20, align: RTL_START, keepNext: si < c.series.length - 1 }),
                       ...c.labels.map((_: any, li: number) =>
-                        mkCell(String(num(s.values[li]) || 0), { width: cWidths[li + 1], size: 20 })
+                        mkCell(String(num(s.values[li]) || 0), { width: cWidths[li + 1], size: 20, keepNext: si < c.series.length - 1 })
                       ),
-                      mkCell(String(rowSum), { width: cWidths[colCount - 1], fill: 'F0FDFA', bold: true, color: '0E5E5A', size: 20 })
+                      mkCell(String(rowSum), {
+                        width: cWidths[colCount - 1],
+                        fill: 'F0FDFA',
+                        bold: true,
+                        color: '0E5E5A',
+                        size: 20,
+                        keepNext: si < c.series.length - 1
+                      })
                     ]
                   })
                 );
               });
-              body.push(
-                new Table({
-                  visuallyRightToLeft: true,
-                  width: { size: CONTENT_W, type: WidthType.DXA },
-                  columnWidths: cWidths,
-                  rows: tRows
-                })
-              );
-              body.push(new Paragraph({ spacing: { before: 40, after: 40 }, children: [] }));
+              body.push(mkTable(cWidths, tRows));
+              body.push(new Paragraph({ keepNext: true, spacing: { before: 30, after: 30 }, children: [] }));
             }
             const pngDataUrl = chartPNG(c, false);
             if (pngDataUrl) {
               body.push(
                 new Paragraph({
                   alignment: AlignmentType.CENTER,
-                  spacing: { before: 40, after: 120 },
+                  spacing: { before: 30, after: 100 },
                   children: [
                     new ImageRun({
                       data: dataUrlBytes(pngDataUrl),
-                      transformation: { width: 640, height: 277 }
+                      transformation: { width: 620, height: 268 }
                     })
                   ]
                 })
@@ -6202,20 +6257,15 @@ export default function App() {
         const u = readyUrls[i];
         const info = u ? await imgToPngInfo(u) : null;
         if (info) {
-          const maxFW = 250;
-          const maxFH = 175;
+          const maxFW = 240;
+          const maxFH = 170;
           const r = Math.min(maxFW / info.width, maxFH / info.height);
           evCells.push(
             new TableCell({
               width: { size: evWidths[i], type: WidthType.DXA },
               verticalAlign: VerticalAlign.CENTER,
-              borders: {
-                top: { style: BorderStyle.SINGLE, size: 8, color: '4472C4' },
-                bottom: { style: BorderStyle.SINGLE, size: 8, color: '4472C4' },
-                left: { style: BorderStyle.SINGLE, size: 8, color: '4472C4' },
-                right: { style: BorderStyle.SINGLE, size: 8, color: '4472C4' }
-              },
-              margins: { top: 100, bottom: 100, left: 100, right: 100 },
+              borders: frameBorders,
+              margins: { top: 90, bottom: 90, left: 90, right: 90 },
               children: [
                 new Paragraph({
                   alignment: AlignmentType.CENTER,
@@ -6236,43 +6286,21 @@ export default function App() {
               width: evWidths[i],
               color: '94A3B8',
               size: 22,
-              padY: 420,
-              borders: {
-                top: { style: BorderStyle.SINGLE, size: 8, color: '4472C4' },
-                bottom: { style: BorderStyle.SINGLE, size: 8, color: '4472C4' },
-                left: { style: BorderStyle.SINGLE, size: 8, color: '4472C4' },
-                right: { style: BorderStyle.SINGLE, size: 8, color: '4472C4' }
-              }
+              padY: 380,
+              borders: frameBorders
             })
           );
         }
       }
-      body.push(
-        new Table({
-          visuallyRightToLeft: true,
-          width: { size: CONTENT_W, type: WidthType.DXA },
-          columnWidths: evWidths,
-          rows: [new TableRow({ cantSplit: true, children: evCells })]
-        })
-      );
+      body.push(mkTable(evWidths, [new TableRow({ cantSplit: true, children: evCells })]));
 
       // 8. Official Signatures
-      body.push(new Paragraph({ spacing: { before: 160, after: 40 }, children: [] }));
+      body.push(new Paragraph({ keepNext: true, spacing: { before: 140, after: 20 }, children: [] }));
       const sigWidths = scaleWidths([50, 50]);
       body.push(
-        new Table({
-          visuallyRightToLeft: true,
-          width: { size: CONTENT_W, type: WidthType.DXA },
-          columnWidths: sigWidths,
-          borders: {
-            top: noBorder,
-            bottom: noBorder,
-            left: noBorder,
-            right: noBorder,
-            insideHorizontal: noBorder,
-            insideVertical: noBorder
-          },
-          rows: [
+        mkTable(
+          sigWidths,
+          [
             new TableRow({
               cantSplit: true,
               children: [
@@ -6290,11 +6318,33 @@ export default function App() {
                 })
               ]
             })
-          ]
-        })
+          ],
+          {
+            top: noBorder,
+            bottom: noBorder,
+            left: noBorder,
+            right: noBorder,
+            insideHorizontal: noBorder,
+            insideVertical: noBorder
+          }
+        )
       );
 
       const doc = new Document({
+        styles: {
+          default: {
+            document: {
+              run: {
+                font: FONT,
+                rightToLeft: true,
+                language: { value: 'ar-SA', bidirectional: 'ar-SA' }
+              },
+              paragraph: {
+                bidirectional: true
+              }
+            }
+          }
+        },
         sections: [
           {
             properties: {
@@ -6304,7 +6354,7 @@ export default function App() {
                   height: 16838,
                   orientation: PageOrientation.LANDSCAPE
                 },
-                margin: { top: 1550, bottom: 720, left: 720, right: 720, header: 360, footer: 360 }
+                margin: { top: 1620, bottom: 680, left: 820, right: 820, header: 300, footer: 300 }
               }
             },
             headers: { default: docHeader },
